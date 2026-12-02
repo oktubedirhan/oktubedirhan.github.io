@@ -56,6 +56,13 @@ export function parseGrades(text: string): GradeRow[] {
     const digits = tokens[i + 1];
     if (!kind || !isNum(digits) || /[.,]/.test(digits)) continue;
     const next = tokens[i + 2];
+    // Ara sınav bölümleri: "MT1A 55", "MT1B 14" (A = dinleme/dil/kelime/okuma, B = writing).
+    if ((kind === 'MT' || kind === 'MD') && digits.length <= 2 && /^[AB]$/.test(next ?? '') && isNum(tokens[i + 3])) {
+      const v = toVal(tokens[i + 3]);
+      if (Number.isFinite(v) && v >= 0 && v <= 100) rows.set(`MT${Number(digits)}${next}`, v);
+      i += 3;
+      continue;
+    }
     let num: string;
     let value: number;
     if (isNum(next) && digits.length <= 3) {
@@ -104,6 +111,8 @@ export interface ComputeOutput {
   midtermTaken: number;
   midtermTotal: number;
   midtermAvg: number | null;
+  /** Bölümlerinden biri eksik olduğu için hesaba katılmayan ara sınavların eksik kodları. */
+  midtermMissingParts: string[];
   remainingCount: number;
   /** kalan sınavlarda gereken ortalama (0 < k < n iken). */
   remainingNeeded: number | null;
@@ -115,7 +124,45 @@ export interface ComputeOutput {
   settledPass: boolean | null;
 }
 
-const midOf = (rows: GradeRow[]) => rows.filter((r) => /^(MT|MD)/.test(r.code)).map((r) => r.value);
+export interface Midterm {
+  no: number;
+  /** 100 üzerinden ara sınav notu (A + B toplamı ya da tek satırlık eski MT01 notu). */
+  value: number;
+  /** A ve B'den biri henüz yoksa false; o ara sınav hesaba katılmaz. */
+  complete: boolean;
+  /** Eksik bölümün kodu (ör. "MT1B"). */
+  missingPart: string | null;
+}
+
+/* Ara sınavlar: MT1A + MT1B = 1. ara sınav (100 üzerinden). Bölümsüz eski kodlar (MT01) tek başına
+   bir ara sınavdır. Bölümlerinden biri eksik olan ara sınav "tamamlanmamış" sayılır. */
+export function midterms(rows: GradeRow[]): Midterm[] {
+  const byNo = new Map<number, { A?: number; B?: number; whole?: number }>();
+  for (const r of rows) {
+    const m = /^(?:MT|MD)(\d{1,2})([AB])?$/.exec(r.code);
+    if (!m || !Number.isFinite(r.value)) continue;
+    const no = Number(m[1]);
+    const g = byNo.get(no) ?? {};
+    if (m[2] === 'A') g.A = r.value;
+    else if (m[2] === 'B') g.B = r.value;
+    else g.whole = r.value;
+    byNo.set(no, g);
+  }
+  return [...byNo.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([no, g]) => {
+      if (g.A == null && g.B == null) return { no, value: g.whole!, complete: true, missingPart: null };
+      const complete = g.A != null && g.B != null;
+      return {
+        no,
+        value: Math.min(100, (g.A ?? 0) + (g.B ?? 0)),
+        complete,
+        missingPart: complete ? null : `MT${no}${g.A == null ? 'A' : 'B'}`,
+      };
+    });
+}
+
+const midOf = (rows: GradeRow[]) => midterms(rows).filter((m) => m.complete).map((m) => m.value);
 
 export function compute(
   rows: GradeRow[],
@@ -175,6 +222,7 @@ export function compute(
     midtermTaken,
     midtermTotal,
     midtermAvg,
+    midtermMissingParts: midterms(rows).filter((m) => !m.complete).map((m) => m.missingPart!),
     remainingCount: Math.max(0, midtermCount - midtermTaken),
     remainingNeeded: null,
     status: 'missing',
@@ -233,14 +281,18 @@ export function scenarios(r: number, group: Group): Scenario[] {
    100 üzerinden: ara sınav %50, quiz %25, writing %15, speaking %10; eksik bileşenin ağırlığı paydadan düşer.
    Böylece ara sınava girmiş ve girmemiş öğrenciler aynı ölçekte kıyaslanır. */
 export function rankAverage(rows: GradeRow[]): number | null {
+  let sum = 0;
+  let w = 0;
+  const mids = midterms(rows.filter((r) => !r.tahmin)).filter((m) => m.complete);
+  if (mids.length) {
+    sum += 0.5 * (mids.reduce((a, m) => a + m.value, 0) / mids.length);
+    w += 0.5;
+  }
   const parts: [RegExp, number][] = [
-    [/^(MT|MD)/, 0.5],
     [/^QZ/, 0.25],
     [/^WA/, 0.15],
     [/^SA/, 0.1],
   ];
-  let sum = 0;
-  let w = 0;
   for (const [re, weight] of parts) {
     const vals = rows.filter((r) => !r.tahmin && re.test(r.code) && Number.isFinite(r.value)).map((r) => r.value);
     if (!vals.length) continue;

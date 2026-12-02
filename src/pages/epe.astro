@@ -62,7 +62,7 @@ import Base from '../layouts/Base.astro';
       <p class="empty" id="bos">Henüz not yok. Görüntü ekle, yaz ya da elle ekle.</p>
       <ul class="rows" id="satirlar"></ul>
       <button type="button" class="btn add" id="ekle">+ Satır ekle</button>
-      <p class="hint legend"><b>QZ</b> quiz · <b>WA</b> writing · <b>SA</b> speaking · <b>MT</b> ara sınav (aldıysan) · <b>AT</b> devam</p>
+      <p class="hint legend"><b>QZ</b> quiz · <b>WA</b> writing · <b>SA</b> speaking · <b>MT1A + MT1B</b> 1. ara sınav (toplamı 100 üzerinden) · <b>AT</b> devam</p>
     </section>
 
     <section class="card" aria-labelledby="h-ayar" data-kapili data-sekme="not">
@@ -164,6 +164,12 @@ import Base from '../layouts/Base.astro';
   const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
   const kind = (code: string) => code.slice(0, 2).toUpperCase();
   const kindName: Record<string, string> = { QZ: 'quiz', WA: 'writing', SA: 'speaking', MT: 'ara sınav', MD: 'ara sınav', AT: 'devam · sayılmaz' };
+  // MT1A / MT1B: aynı ara sınavın iki bölümü; toplamları o ara sınavın 100 üzerinden notu.
+  const etiket = (code: string) => {
+    const b = /^(?:MT|MD)\d{1,2}([AB])$/.exec(code.toUpperCase())?.[1];
+    if (b) return b === 'A' ? 'ara sınav · A' : 'ara sınav · B (writing)';
+    return kindName[kind(code)] ?? '?';
+  };
 
   function renderRows() {
     empty.hidden = state.rows.length > 0;
@@ -174,7 +180,7 @@ import Base from '../layouts/Base.astro';
           <input id="kod-${i}" class="code" data-i="${i}" data-f="code" value="${esc(r.code)}" autocomplete="off" autocapitalize="characters" spellcheck="false" />
           <label class="sr-only" for="not-${i}">Not</label>
           <input id="not-${i}" class="val" data-i="${i}" data-f="value" type="number" inputmode="decimal" min="0" max="100" step="any" value="${Number.isFinite(r.value) ? r.value : ''}" />
-          <span class="kind">${kindName[kind(r.code)] ?? '?'}${r.tahmin ? ' · tahmin' : ''}</span>
+          <span class="kind">${etiket(r.code)}${r.tahmin ? ' · tahmin' : ''}</span>
           <button type="button" class="del" data-del="${i}" aria-label="${esc(r.code)} satırını sil">×</button>
         </li>`,
       )
@@ -189,7 +195,7 @@ import Base from '../layouts/Base.astro';
       state.rows[i].code = el.value.toUpperCase().trim();
       const li = el.closest('li')!;
       li.classList.toggle('ignored', kind(state.rows[i].code) === 'AT');
-      li.querySelector('.kind')!.textContent = (kindName[kind(state.rows[i].code)] ?? '?') + (state.rows[i].tahmin ? ' · tahmin' : '');
+      li.querySelector('.kind')!.textContent = etiket(state.rows[i].code) + (state.rows[i].tahmin ? ' · tahmin' : '');
     } else {
       state.rows[i].value = el.value === '' ? NaN : Number(el.value);
     }
@@ -343,7 +349,10 @@ import Base from '../layouts/Base.astro';
         .join('')}
       </tbody></table>`;
 
-    out.innerHTML = `${big}${tahminli ? '<p class="hint guess-note">Tahmini notlar dahil hesaplandı; sıralamaya yalnızca gerçek notlar girer.</p>' : ''}
+    const eksikBolum = res.midtermMissingParts.length
+      ? `<p class="hint guess-note">${res.midtermMissingParts.join(', ')} notu henüz yok; o ara sınav iki bölümü de girilince hesaba katılır (A + B = 100 üzerinden).</p>`
+      : '';
+    out.innerHTML = `${big}${eksikBolum}${tahminli ? '<p class="hint guess-note">Tahmini notlar dahil hesaplandı; sıralamaya yalnızca gerçek notlar girer.</p>' : ''}
       <h3 class="sub">Şu ana kadarki katkın</h3>
       <table class="parts"><tbody>${breakdown}
         <tr class="sum"><th scope="row">Toplam (ara sınavsız)</th><td></td><td>${fmt(r)} / 50</td></tr>

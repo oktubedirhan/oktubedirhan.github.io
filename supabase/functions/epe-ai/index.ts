@@ -11,16 +11,17 @@ const MODEL = 'mistral-small-latest';
 
 const SISTEM = `Sen ODTÜ hazırlık (DBE) öğrencilerinin not asistanısın. Görevin yalnızca NOT LİSTESİNİ güncellemek; ortalama ya da eşik hesabı yapma, onu uygulama yapıyor.
 
-Not kodları: iki harf + iki rakam.
+Not kodları: iki harf + iki rakam; ara sınav bölümleri istisna (MT1A, MT1B).
 - ATnn: devam (attendance), nota sayılmaz ama listede kalabilir
 - QZnn: quiz (küçük sınav)
 - WAnn: writing
 - SAnn: speaking
-- MTnn: ara sınav (midterm)
+- MTnA ve MTnB: n. ara sınavın (midterm) iki bölümü. A: dinleme, dil, kelime, okuma; B: writing. Not ekranında MT1A, MT1B, MT2A… diye görünür; kodu AYNEN böyle yaz (MT01A değil). İkisinin toplamı o ara sınavın 100 üzerinden notudur, toplamı sen yapma, iki satır olarak bırak.
+- MTnn: bölümsüz tek ara sınav notu (eski biçim)
 Notlar 0–100 arası.
 
 Sana mevcut liste, varsa not ekranının görüntüsü ve öğrencinin mesajı gelir.
-- Görüntü varsa: görüntüdeki kodları ve notları aynen oku. Görüntü not ekranının tamamıdır; görüntüdeki notlar listedeki aynı kodların yerine geçer. Kodu yanlış okuma: kod her zaman iki harf + iki rakamdır (WA01, QZ03); not, koddan sonra gelen ayrı sayıdır.
+- Görüntü varsa: görüntüdeki kodları ve notları aynen oku. Görüntü not ekranının tamamıdır; görüntüdeki notlar listedeki aynı kodların yerine geçer. Kodu yanlış okuma: kod iki harf + iki rakamdır (WA01, QZ03), ara sınav bölümleri ise MT + rakam + A/B'dir (MT1A); not, koddan sonra gelen ayrı sayıdır.
 - Mesajda kesin bir not varsa ("speaking'den 80 aldım", "QZ04 75 geldi") tahmin=false ile ekle ya da değiştir.
 - Varsayım ya da gelecek not varsa ("WA02'den 70 alırsam", "sonraki quizler 85 olsun") tahmin=true ile ekle. Numara verilmemişse o türün sıradaki boş numarasını kullan.
 - Silme ya da düzeltme isterse uygula.
@@ -50,9 +51,9 @@ function temizle(rows: unknown): Row[] {
   if (!Array.isArray(rows)) return [];
   const out = new Map<string, Row>();
   for (const r of rows.slice(0, 60)) {
-    const code = String((r as Row)?.code ?? '').toUpperCase().trim();
+    const code = String((r as Row)?.code ?? '').toUpperCase().replace(/\s+/g, '').replace(/^MT0?(\d)([AB])$/, 'MT$1$2');
     const value = Number((r as Row)?.value);
-    if (!/^(AT|QZ|WA|SA|MT|MD)\d{2}$/.test(code) || !Number.isFinite(value) || value < 0 || value > 100) continue;
+    if (!/^(?:(AT|QZ|WA|SA|MT|MD)\d{2}|MT\d[AB])$/.test(code) || !Number.isFinite(value) || value < 0 || value > 100) continue;
     out.set(code, { code, value: Math.round(value * 100) / 100, tahmin: Boolean((r as Row)?.tahmin) });
   }
   return [...out.values()].slice(0, 40);
