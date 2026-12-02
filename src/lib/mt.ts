@@ -20,6 +20,10 @@ export const COMPONENTS: Record<ComponentKey, { label: string; weight: number }>
   SA: { label: 'Konuşma değerlendirmesi', weight: 0.1 },
 };
 
+/** DBE 501 güz dönemi planı: toplam kaç quiz, writing, speaking ve ara sınav var. Kalanlar buna göre bulunur. */
+export const DONEM: Record<ComponentKey, number> = { QZ: 10, WA: 2, SA: 2 };
+export const DONEM_ARA_SINAV = 2;
+
 export const fmt = (n: number) => n.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /* OCR tolere eden ön düzeltmeler: O/I rakam komşuluysa 0/1'dir;
@@ -90,10 +94,19 @@ export function parseGrades(text: string): GradeRow[] {
 }
 
 export interface Average {
+  /** Dönem sonu için kullanılan ortalama (kalanlar için beklenen not girildiyse onu da içerir). */
   avg: number;
+  /** Girilmiş not sayısı. */
   count: number;
+  /** Hiç not yok, tamamen tahmin. */
   estimated: boolean;
   contribution: number;
+  /** Dönem sonuna kadar kalan not sayısı (DONEM - girilen). */
+  remaining: number;
+  /** Kalanlar için beklenen not hesaba katıldı mı. */
+  expectedUsed: boolean;
+  /** Yalnızca girilmiş notların ortalaması. */
+  currentAvg: number | null;
 }
 
 export interface ComputeOutput {
@@ -172,13 +185,19 @@ export function compute(
 ): ComputeOutput {
   const threshold = THRESHOLD[group];
   const avgOf = (vals: number[]) => vals.reduce((a, b) => a + b, 0) / vals.length;
-  const mk = (vals: number[], est: number | null | undefined, weight: number): Average | null => {
+  // Kalan notlar için beklenen ortalama (est) girildiyse dönem sonu ortalaması girilenlerle birlikte hesaplanır;
+  // girilmediyse şu anki ortalama sayılır (kalanlardan da aynısı alınmış gibi).
+  const mk = (vals: number[], est: number | null | undefined, weight: number, key: ComponentKey): Average | null => {
+    const remaining = Math.max(0, DONEM[key] - vals.length);
+    const hasEst = est != null && Number.isFinite(est);
     if (vals.length) {
-      const avg = avgOf(vals);
-      return { avg, count: vals.length, estimated: false, contribution: weight * avg };
+      const currentAvg = avgOf(vals);
+      const expectedUsed = hasEst && remaining > 0;
+      const avg = expectedUsed ? (vals.reduce((a, b) => a + b, 0) + est! * remaining) / (vals.length + remaining) : currentAvg;
+      return { avg, count: vals.length, estimated: false, contribution: weight * avg, remaining, expectedUsed, currentAvg };
     }
-    if (est != null && Number.isFinite(est)) {
-      return { avg: est, count: 0, estimated: true, contribution: weight * est };
+    if (hasEst) {
+      return { avg: est!, count: 0, estimated: true, contribution: weight * est!, remaining, expectedUsed: true, currentAvg: null };
     }
     return null;
   };
@@ -187,16 +206,19 @@ export function compute(
     rows.filter((r) => r.code.startsWith('QZ')).map((r) => r.value),
     estimates.QZ,
     COMPONENTS.QZ.weight,
+    'QZ',
   );
   const writing = mk(
     rows.filter((r) => r.code.startsWith('WA')).map((r) => r.value),
     estimates.WA,
     COMPONENTS.WA.weight,
+    'WA',
   );
   const speaking = mk(
     rows.filter((r) => r.code.startsWith('SA')).map((r) => r.value),
     estimates.SA,
     COMPONENTS.SA.weight,
+    'SA',
   );
 
   const missing: ComponentKey[] = [];
@@ -269,10 +291,18 @@ export interface Scenario {
   pass: boolean;
 }
 
-/* Ara sınav ortalaması 50/60/…/100 olursa güz ortalaması ne olur? */
-export function scenarios(r: number, group: Group): Scenario[] {
+/* Ara sınav ortalaması 50/60/…/100 olursa güz ortalaması ne olur?
+   Bazı ara sınavlar alındıysa (taken), değerler KALAN ara sınavların ortalamasıdır;
+   alınanlar gerçek notlarıyla hesaba girer. */
+export function scenarios(
+  r: number,
+  group: Group,
+  taken?: { count: number; taken: number; total: number },
+): Scenario[] {
+  const left = taken ? taken.count - taken.taken : 0;
   return [50, 60, 70, 80, 90, 100].map((midterm) => {
-    const fall = r + 0.5 * midterm;
+    const avg = taken && taken.taken > 0 && left > 0 ? (taken.total + midterm * left) / taken.count : midterm;
+    const fall = r + 0.5 * avg;
     return { midterm, fall, pass: fall >= THRESHOLD[group] };
   });
 }

@@ -103,7 +103,7 @@ import Base from '../layouts/Base.astro';
     <section class="rule-box" aria-labelledby="h-kural" data-kapili data-sekme="not">
       <h2 id="h-kural" class="sub">Kural</h2>
       <p><b>Özel güz ortalaması</b> = Ara sınavlar %50 + Quizler %25 + Writing %15 + Speaking %10. Yuvarlama geçerli: 501'de <b>74,50</b> ve üstü İYS II'ye girer, 74,49 ve altı DBE502'ye devam eder (401'de eşik 79,50).</p>
-      <p class="muted">Hesap şu anki notlarla; yeni quiz, writing ya da speaking notu gelince tekrar gir. Resmi değil, kendi hesabımız; son söz DBE'nin.</p>
+      <p class="muted">Güz döneminde 2 ara sınav (her biri A + B = 100), 10 quiz, 2 writing ve 2 speaking var. Kalanlar için beklediğin notu Ayarlar'a yazabilirsin; yazmazsan şu anki ortalaman sayılır. Yeni not gelince tekrar gir. Resmi değil, kendi hesabımız; son söz DBE'nin.</p>
     </section>
 
     <section class="card" aria-labelledby="h-yazi" data-kapili data-sekme="yazi">
@@ -138,18 +138,25 @@ import Base from '../layouts/Base.astro';
 </Base>
 
 <script>
-  import { parseGrades, compute, scenarios, fmt, rankAverage, COMPONENTS, type GradeRow, type Group, type ComponentKey } from '../lib/mt';
+  import { parseGrades, compute, scenarios, fmt, rankAverage, COMPONENTS, DONEM, DONEM_ARA_SINAV, type GradeRow, type Group, type ComponentKey } from '../lib/mt';
   import { epeHazir, kaydet, siralama, sil, EpeHata, EPE_URL, type SiraSatiri } from '../lib/epe';
 
   const KEY = 'mt-hesap';
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
   type State = { rows: GradeRow[]; group: Group; count: number; est: Partial<Record<ComponentKey, number | null>> };
-  let state: State = { rows: [], group: '501', count: 2, est: {} };
+  let state: State & { v?: number } = { rows: [], group: '501', count: DONEM_ARA_SINAV, est: {}, v: 2 };
 
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? 'null');
-    if (saved && Array.isArray(saved.rows)) state = { ...state, ...saved };
+    if (saved && Array.isArray(saved.rows)) {
+      state = { ...state, ...saved };
+      // v2: güzde 2 ara sınav olduğu kesinleşti; eski kayıtlardaki ara sınav sayısı bir kez 2'ye çekilir.
+      if (!saved.v) {
+        state.count = DONEM_ARA_SINAV;
+        state.v = 2;
+      }
+    }
   } catch {}
 
   const save = () => {
@@ -241,20 +248,25 @@ import Base from '../layouts/Base.astro';
   });
 
   const estBox = $('tahminler');
-  function renderEstimates(missing: ComponentKey[]) {
-    const keys = (['QZ', 'WA', 'SA'] as ComponentKey[]).filter((k) => missing.includes(k) || state.est[k] != null);
-    const present = new Set(state.rows.filter((r) => Number.isFinite(r.value)).map((r) => kind(r.code)));
-    const need = keys.filter((k) => !present.has(k));
-    estBox.hidden = need.length === 0;
-    const current = estBox.dataset.keys;
-    if (current === need.join(',')) return;
-    estBox.dataset.keys = need.join(',');
+  function renderEstimates(_missing: ComponentKey[]) {
+    const real = state.rows.filter((r) => r.code && Number.isFinite(r.value));
+    const bilgi = (['QZ', 'WA', 'SA'] as ComponentKey[]).map((k) => {
+      const vals = real.filter((r) => kind(r.code) === k).map((r) => r.value);
+      const kalan = Math.max(0, DONEM[k] - vals.length);
+      const ort = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      return { k, kalan, ort };
+    }).filter((x) => x.kalan > 0);
+    estBox.hidden = bilgi.length === 0;
+    const anahtar = bilgi.map((x) => `${x.k}${x.kalan}:${x.ort ?? '-'}`).join(',');
+    if (estBox.dataset.keys === anahtar) return;
+    estBox.dataset.keys = anahtar;
+    const ad: Record<ComponentKey, string> = { QZ: 'quiz', WA: 'writing', SA: 'speaking' };
     estBox.innerHTML =
-      `<p class="hint">Bunlardan henüz notun yok. Kaç almayı beklediğini yaz:</p>` +
-      need
+      `<p class="hint">Dönem sonuna kadar ${bilgi.map((x) => `${x.kalan} ${ad[x.k]}`).join(', ')} daha var. Kalanlardan ortalama kaç beklediğini yazarsan hesaba katılır; boş bırakırsan şu anki ortalaman sayılır.</p>` +
+      bilgi
         .map(
-          (k) => `<label class="est"><span>${COMPONENTS[k].label}</span>
-            <input type="number" inputmode="decimal" min="0" max="100" step="any" data-est="${k}" value="${state.est[k] ?? ''}" placeholder="tahmini not" /></label>`,
+          (x) => `<label class="est"><span>${COMPONENTS[x.k].label} <span class="muted">· ${x.kalan} kaldı</span></span>
+            <input type="number" inputmode="decimal" min="0" max="100" step="any" data-est="${x.k}" value="${state.est[x.k] ?? ''}" placeholder="${x.ort != null ? fmt(x.ort) : 'beklenen not'}" /></label>`,
         )
         .join('');
   }
@@ -273,9 +285,7 @@ import Base from '../layouts/Base.astro';
     save();
     queueSync();
     const rows = state.rows.filter((r) => r.code && Number.isFinite(r.value) && r.value >= 0 && r.value <= 100);
-    const est = Object.fromEntries(
-      Object.entries(state.est).filter(([k]) => !rows.some((r) => kind(r.code) === k)),
-    );
+    const est = state.est;
     const res = compute(rows, state.group, state.count, est);
     renderEstimates(res.missing);
     const thr = fmt(res.threshold);
@@ -286,7 +296,7 @@ import Base from '../layouts/Base.astro';
     }
     if (res.missing.length) {
       const names = res.missing.map((k) => COMPONENTS[k].label.toLowerCase()).join(', ');
-      out.innerHTML = `<p class="empty">Hesap için eksik: <b>${names}</b>. Yukarıdaki Ayarlar'a tahmini notunu yaz ya da satır ekle.</p>`;
+      out.innerHTML = `<p class="empty">Hesap için eksik: <b>${names}</b>. Ayarlar'da beklediğin notu yaz ya da satır ekle.</p>`;
       return;
     }
 
@@ -334,17 +344,40 @@ import Base from '../layouts/Base.astro';
     const breakdown = parts
       .map(
         ([name, a, w]) => `<tr><th scope="row">${name} <span class="muted">%${Math.round(w * 100)}</span></th>
-          <td>${fmt(a.avg)}${a.estimated ? ' <span class="muted">(tahmin)</span>' : a.count > 1 ? ` <span class="muted">(${a.count} not)</span>` : ''}</td>
+          <td>${fmt(a.avg)}${
+            a.estimated
+              ? ' <span class="muted">(tahmin)</span>'
+              : a.expectedUsed
+                ? ` <span class="muted">(${a.count} not + ${a.remaining} beklenen)</span>`
+                : ` <span class="muted">(${a.count} not${a.remaining ? ` · ${a.remaining} kaldı` : ''})</span>`
+          }</td>
           <td>+${fmt(a.contribution)}</td></tr>`,
       )
       .join('');
 
+    // Girilmiş ara sınavlar: her biri güz ortalamasına %50 / ara sınav sayısı kadar katkı yapar.
+    const n = res.midtermCount;
+    const k = Math.min(res.midtermTaken, n);
+    const araKatki = k ? (0.5 * res.midtermTotal) / Math.max(n, res.midtermTaken) : 0;
+    const araSatir = k
+      ? `<tr><th scope="row">Ara sınav <span class="muted">%50</span></th>
+          <td>${fmt(res.midtermAvg!)} <span class="muted">(${k}/${n} sınav)</span></td>
+          <td>+${fmt(araKatki)}</td></tr>`
+      : '';
+    const tavan = 50 + (k ? (50 * k) / Math.max(n, res.midtermTaken) : 0);
+    const toplamAd = k ? 'Toplam (şu ana kadar)' : 'Toplam (ara sınavsız)';
+    const ayniGiderse =
+      k && k < n
+        ? `<p class="hint">Kalan ara ${n - k === 1 ? 'sınavdan' : 'sınavlardan'} da ${fmt(res.midtermAvg!)} alırsan güz ortalaman <b>${fmt(r + 0.5 * res.midtermAvg!)}</b> olur.</p>`
+        : '';
+    const kalan = n - k;
+
     const table =
       res.status === 'settled'
         ? ''
-        : `<h3 class="sub">Ara sınav ortalaman şöyle olursa</h3>
-      <table class="scen"><thead><tr><th scope="col">Ara sınav ort.</th><th scope="col">Güz ort.</th><th scope="col">Sonuç</th></tr></thead><tbody>
-      ${scenarios(r, state.group)
+        : `<h3 class="sub">${k ? `Kalan ${kalan === 1 ? 'ara sınavdan' : `${kalan} ara sınavda ortalama`} şunu alırsan` : 'Ara sınav ortalaman şöyle olursa'}</h3>
+      <table class="scen"><thead><tr><th scope="col">${k ? 'Kalan ara sınav' : 'Ara sınav ort.'}</th><th scope="col">Güz ort.</th><th scope="col">Sonuç</th></tr></thead><tbody>
+      ${scenarios(r, state.group, k ? { count: n, taken: k, total: res.midtermTotal } : undefined)
         .map((s) => `<tr class="${s.pass ? 'pass' : 'fail'}"><td>${s.midterm}</td><td>${fmt(s.fall)}</td><td>${s.pass ? 'Girer' : 'Giremez'}</td></tr>`)
         .join('')}
       </tbody></table>`;
@@ -354,9 +387,10 @@ import Base from '../layouts/Base.astro';
       : '';
     out.innerHTML = `${big}${eksikBolum}${tahminli ? '<p class="hint guess-note">Tahmini notlar dahil hesaplandı; sıralamaya yalnızca gerçek notlar girer.</p>' : ''}
       <h3 class="sub">Şu ana kadarki katkın</h3>
-      <table class="parts"><tbody>${breakdown}
-        <tr class="sum"><th scope="row">Toplam (ara sınavsız)</th><td></td><td>${fmt(r)} / 50</td></tr>
+      <table class="parts"><tbody>${breakdown}${araSatir}
+        <tr class="sum"><th scope="row">${toplamAd}</th><td></td><td>${fmt(r + araKatki)} / ${fmt(tavan)}</td></tr>
       </tbody></table>
+      ${ayniGiderse}
       ${table}`;
   }
 
