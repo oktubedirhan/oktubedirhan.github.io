@@ -1,0 +1,437 @@
+---
+// /epe yönetim paneli: yalnızca Supabase "epe" projesindeki yoneticiler listesinde olan ve e-postası
+// doğrulanmış kullanıcı tüm öğrencilerin notlarını görür (mt_yonetim RPC). Giriş e-postaya gelen linkle.
+// Menüde yok, arama motorlarına kapalı.
+import Base from '../../layouts/Base.astro';
+---
+
+<Base title="EPE yönetim" description="EPE yönetim paneli" noindex>
+  <header class="page-head">
+    <p class="label">DBE 501 · Yönetim</p>
+    <h1>Sınıfın notları</h1>
+    <p class="lead">Yalnızca yönetici e-postasıyla girilir. Öğrencilerin kaydettiği tüm notlar, tek tek.</p>
+  </header>
+
+  <div class="yon">
+    <section class="card" id="giris" hidden>
+      <h2 class="card-title">Giriş</h2>
+      <form id="giris-form" class="row-form">
+        <label for="eposta" class="field-label">E-posta</label>
+        <input id="eposta" type="email" autocomplete="email" required />
+        <button type="submit" class="btn btn-primary">Giriş linki gönder</button>
+      </form>
+      <p class="hint" id="giris-durum" role="status"></p>
+    </section>
+
+    <section id="panel" hidden>
+      <div class="bar">
+        <p class="hint" id="ozet"></p>
+        <div class="bar-tools">
+          <label class="sr-only" for="ara">Ara</label>
+          <input id="ara" type="search" placeholder="İsim ara" />
+          <button type="button" class="btn" id="csv">CSV indir</button>
+          <button type="button" class="btn" id="cikis">Çıkış</button>
+        </div>
+      </div>
+      <div class="tw">
+        <table class="grid">
+          <thead id="bas"></thead>
+          <tbody id="govde"></tbody>
+        </table>
+      </div>
+      <p class="hint">Sıra, sınıf sıralamasındaki ortalamaya göredir (ara sınav %50, quiz %25, writing %15, speaking %10; olmayan bileşen paydadan düşer). Ara sınav sütunu A + B toplamıdır; bölümlerden biri eksikse gri görünür. Satıra basınca o öğrencinin tüm notları açılır.</p>
+    </section>
+    <p class="hint err" id="hata" role="alert" hidden></p>
+  </div>
+</Base>
+
+<script>
+  import { EPE_URL, EPE_KEY } from '../../lib/epe';
+  import { midterms, fmt, type GradeRow } from '../../lib/mt';
+
+  type Satir = { id: string; ad: string; grup: string; notlar: GradeRow[]; ortalama: number; olusturma: string; guncelleme: string };
+  const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+  const OTURUM = 'epe-yonetim-oturum';
+  const esc = (s: string) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+
+  type Oturum = { access_token: string; refresh_token: string; expires_at: number };
+  const oku = (): Oturum | null => {
+    try {
+      return JSON.parse(sessionStorage.getItem(OTURUM) ?? 'null');
+    } catch {
+      return null;
+    }
+  };
+  const yaz = (o: Oturum | null) => {
+    try {
+      if (o) sessionStorage.setItem(OTURUM, JSON.stringify(o));
+      else sessionStorage.removeItem(OTURUM);
+    } catch {}
+  };
+
+  function hata(msg: string) {
+    $('hata').textContent = msg;
+    $('hata').hidden = !msg;
+  }
+
+  // Giriş linkinden dönüş: #access_token=…&refresh_token=…&expires_in=…
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('access_token')) {
+    yaz({
+      access_token: h.get('access_token')!,
+      refresh_token: h.get('refresh_token') ?? '',
+      expires_at: Date.now() / 1000 + Number(h.get('expires_in') ?? 3600),
+    });
+    history.replaceState(null, '', location.pathname);
+  } else if (h.get('error_description')) {
+    hata('Giriş linki geçersiz ya da süresi dolmuş: ' + h.get('error_description'));
+    history.replaceState(null, '', location.pathname);
+  }
+
+  async function gecerliOturum(): Promise<Oturum | null> {
+    let o = oku();
+    if (!o) return null;
+    if (o.expires_at - 60 > Date.now() / 1000) return o;
+    if (!o.refresh_token) return null;
+    const res = await fetch(`${EPE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: { apikey: EPE_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: o.refresh_token }),
+    });
+    if (!res.ok) return (yaz(null), null);
+    const j = await res.json();
+    o = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() / 1000 + j.expires_in };
+    yaz(o);
+    return o;
+  }
+
+  async function rpc<T>(fn: string, body: object = {}): Promise<T> {
+    const o = await gecerliOturum();
+    if (!o) throw new Error('oturum');
+    const res = await fetch(`${EPE_URL}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      headers: { apikey: EPE_KEY, Authorization: `Bearer ${o.access_token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(/yetkisiz/.test(t) ? 'yetkisiz' : res.status === 401 ? 'oturum' : 'sunucu');
+    }
+    return res.json();
+  }
+
+  // ---- Giriş
+  $('giris-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = $<HTMLInputElement>('eposta').value.trim();
+    const durum = $('giris-durum');
+    durum.textContent = 'Gönderiliyor…';
+    const donus = location.origin + location.pathname;
+    const res = await fetch(`${EPE_URL}/auth/v1/otp?redirect_to=${encodeURIComponent(donus)}`, {
+      method: 'POST',
+      headers: { apikey: EPE_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, create_user: true }),
+    }).catch(() => null);
+    durum.textContent =
+      res && res.ok
+        ? 'Giriş linki gönderildi. E-postandaki linke bu cihazda tıkla (spam klasörüne de bak).'
+        : res?.status === 429
+          ? 'Çok sık denendi; birkaç dakika sonra tekrar dene.'
+          : 'Link gönderilemedi.';
+  });
+
+  $('cikis').addEventListener('click', async () => {
+    const o = oku();
+    if (o) await fetch(`${EPE_URL}/auth/v1/logout`, { method: 'POST', headers: { apikey: EPE_KEY, Authorization: `Bearer ${o.access_token}` } }).catch(() => {});
+    yaz(null);
+    location.reload();
+  });
+
+  // ---- Tablo
+  let veri: Satir[] = [];
+  const tur = (c: string) => c.slice(0, 2);
+  const ort = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : null);
+
+  function ozetle(s: Satir) {
+    const n = s.notlar.filter((r) => r && Number.isFinite(r.value));
+    const mids = midterms(n);
+    const deger = (k: string) => n.filter((r) => tur(r.code) === k).map((r) => r.value);
+    return { mids, qz: deger('QZ'), wa: deger('WA'), sa: deger('SA') };
+  }
+
+  function ciz() {
+    const q = $<HTMLInputElement>('ara').value.trim().toLocaleLowerCase('tr');
+    const liste = veri.filter((s) => !q || s.ad.toLocaleLowerCase('tr').includes(q));
+    const maxMt = Math.max(1, ...veri.map((s) => Math.max(0, ...ozetle(s).mids.map((m) => m.no))));
+    const mtNo = Array.from({ length: maxMt }, (_, i) => i + 1);
+    $('bas').innerHTML = `<tr><th>#</th><th>Ad</th><th>Grup</th><th>Ort.</th>${mtNo.map((i) => `<th>MT${i}</th>`).join('')}<th>Quiz</th><th>WA</th><th>SA</th><th>Güncelleme</th><th></th></tr>`;
+    const kolon = 9 + mtNo.length;
+    $('govde').innerHTML = liste
+      .map((s, i) => {
+        const o = ozetle(s);
+        const mtHucre = mtNo
+          .map((no) => {
+            const m = o.mids.find((x) => x.no === no);
+            if (!m) return '<td class="muted">–</td>';
+            return `<td class="${m.complete ? '' : 'muted'}" title="${m.complete ? '' : esc(m.missingPart ?? '') + ' eksik'}">${fmt(m.value)}</td>`;
+          })
+          .join('');
+        const bil = (v: number[]) => (v.length ? `${fmt(ort(v)!)} <span class="muted">(${v.length})</span>` : '<span class="muted">–</span>');
+        const tum = s.notlar
+          .filter((r) => r && r.code)
+          .sort((a, b) => a.code.localeCompare(b.code))
+          .map((r) => `<span class="pill"><b>${esc(r.code)}</b> ${fmt(r.value)}</span>`)
+          .join('');
+        const t = new Date(s.guncelleme);
+        return `<tr class="ana" data-i="${s.id}" tabindex="0" aria-expanded="false">
+            <td class="muted">${veri.indexOf(s) + 1}</td><th scope="row">${esc(s.ad)}</th><td>${esc(s.grup)}</td>
+            <td><b>${fmt(Number(s.ortalama))}</b></td>${mtHucre}<td>${bil(o.qz)}</td><td>${bil(o.wa)}</td><td>${bil(o.sa)}</td>
+            <td class="muted">${t.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' })} ${t.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}</td>
+            <td><button type="button" class="del" data-sil="${s.id}" aria-label="${esc(s.ad)} kaydını sil">Sil</button></td>
+          </tr>
+          <tr class="detay" data-d="${s.id}" hidden><td colspan="${kolon}"><div class="pills">${tum || '<span class="muted">Not yok</span>'}</div></td></tr>`;
+      })
+      .join('');
+    const n = veri.length;
+    $('ozet').textContent = `${n} öğrenci · ${veri.reduce((a, s) => a + s.notlar.length, 0)} not` + (q ? ` · ${liste.length} eşleşme` : '');
+  }
+
+  $('govde').addEventListener('click', async (e) => {
+    const t = e.target as HTMLElement;
+    const sil = t.closest<HTMLButtonElement>('[data-sil]');
+    if (sil) {
+      const s = veri.find((x) => x.id === sil.dataset.sil);
+      if (!s || !confirm(`${s.ad} adlı öğrencinin kaydı ve tüm notları silinsin mi? Bu geri alınamaz.`)) return;
+      try {
+        await rpc('mt_yonetim_sil', { p_id: s.id });
+        veri = veri.filter((x) => x.id !== s.id);
+        ciz();
+      } catch {
+        hata('Silinemedi.');
+      }
+      return;
+    }
+    const tr = t.closest<HTMLTableRowElement>('tr.ana');
+    if (!tr) return;
+    const d = document.querySelector<HTMLTableRowElement>(`tr[data-d="${tr.dataset.i}"]`)!;
+    d.hidden = !d.hidden;
+    tr.setAttribute('aria-expanded', String(!d.hidden));
+  });
+  $('govde').addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement).matches('tr.ana')) {
+      e.preventDefault();
+      (e.target as HTMLElement).click();
+    }
+  });
+  $('ara').addEventListener('input', ciz);
+
+  $('csv').addEventListener('click', () => {
+    const kodlar = [...new Set(veri.flatMap((s) => s.notlar.map((r) => r.code)))].sort();
+    const q = (v: string) => `"${String(v).replace(/"/g, '""')}"`;
+    const satirlar = [
+      ['Ad', 'Grup', 'Ortalama', ...kodlar, 'Güncelleme'].map(q).join(','),
+      ...veri.map((s) => {
+        const m = new Map(s.notlar.map((r) => [r.code, r.value]));
+        return [s.ad, s.grup, String(s.ortalama).replace('.', ','), ...kodlar.map((k) => (m.has(k) ? String(m.get(k)).replace('.', ',') : '')), s.guncelleme].map(q).join(',');
+      }),
+    ];
+    const blob = new Blob(['﻿' + satirlar.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `epe-notlar-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  async function baslat() {
+    const o = await gecerliOturum();
+    if (!o) {
+      $('giris').hidden = false;
+      return;
+    }
+    try {
+      veri = await rpc<Satir[]>('mt_yonetim');
+      $('panel').hidden = false;
+      ciz();
+    } catch (e) {
+      const k = (e as Error).message;
+      if (k === 'yetkisiz') {
+        hata('Bu hesap yönetici değil.');
+        $('panel').hidden = true;
+        $('giris').hidden = false;
+        yaz(null);
+      } else if (k === 'oturum') {
+        yaz(null);
+        $('giris').hidden = false;
+      } else hata('Notlar yüklenemedi, sayfayı yenile.');
+    }
+  }
+  baslat();
+</script>
+
+<style is:global>
+  .yon {
+    display: grid;
+    gap: var(--space-5);
+  }
+  .yon .card {
+    background: var(--paper-raised);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-lg);
+    padding: var(--space-5);
+    max-width: 32rem;
+  }
+  .yon .card-title {
+    margin: 0 0 var(--space-4);
+    font-size: 20px;
+  }
+  .yon .hint {
+    margin: var(--space-2) 0 0;
+    font-size: 14px;
+    line-height: 20px;
+    color: var(--ink-muted);
+  }
+  .yon .err {
+    color: var(--accent-2);
+    font-weight: 500;
+  }
+  .yon .field-label {
+    flex-basis: 100%;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink-muted);
+  }
+  .yon .row-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+  }
+  .yon input[type='email'],
+  .yon input[type='search'] {
+    flex: 1 1 14rem;
+    font: inherit;
+    font-size: 16px;
+    color: var(--ink);
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    min-height: 44px;
+  }
+  .yon button.btn {
+    font: inherit;
+    font-size: 15px;
+    font-weight: 500;
+    border: 0;
+    cursor: pointer;
+    min-height: 44px;
+  }
+  .yon .bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+  .yon .bar .hint {
+    margin: 0;
+  }
+  .yon .bar-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    flex: 1 1 20rem;
+    justify-content: flex-end;
+  }
+  .yon .tw {
+    overflow-x: auto;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--paper-raised);
+  }
+  .yon .grid {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+  }
+  .yon .grid th,
+  .yon .grid td {
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    white-space: nowrap;
+  }
+  .yon .grid th:nth-child(2),
+  .yon .grid td:nth-child(2),
+  .yon .grid tbody th {
+    text-align: left;
+  }
+  .yon .grid thead th {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    background: var(--paper-sunk);
+    position: sticky;
+    top: 0;
+  }
+  .yon .grid tbody th {
+    font-weight: 600;
+  }
+  .yon tr.ana {
+    cursor: pointer;
+  }
+  .yon tr.ana:hover,
+  .yon tr.ana[aria-expanded='true'] {
+    background: var(--paper-sunk);
+  }
+  .yon tr.ana:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .yon tr.detay td {
+    text-align: left;
+    white-space: normal;
+    background: var(--paper-sunk);
+  }
+  .yon .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .yon .pill {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--rule);
+    background: var(--paper-raised);
+  }
+  .yon .muted {
+    color: var(--ink-muted);
+  }
+  .yon .del {
+    font: inherit;
+    font-size: 13px;
+    color: var(--accent-2);
+    background: none;
+    border: 0;
+    padding: 6px 4px;
+    cursor: pointer;
+  }
+  .yon .del:hover {
+    text-decoration: underline;
+  }
+  .yon .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .yon [hidden] {
+    display: none !important;
+  }
+</style>

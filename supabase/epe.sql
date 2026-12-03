@@ -132,3 +132,71 @@ $$;
 
 revoke all on function public.ai_hak(text, int, int) from public, anon, authenticated;
 grant execute on function public.ai_hak(text, int, int) to service_role;
+
+-- /epe/yonetim: yönetim paneli. Yalnızca yoneticiler listesindeki ve e-postası doğrulanmış (giriş linkine
+-- tıklamış) kullanıcı tüm notları görür ve kayıt silebilir. Yönetici e-postası bu dosyaya yazılmaz;
+-- Supabase'de elle eklenir: insert into public.yoneticiler (email) values ('<e-posta>');
+create table public.yoneticiler (
+  email text primary key check (email = lower(email))
+);
+alter table public.yoneticiler enable row level security;
+revoke all on public.yoneticiler from anon, authenticated;
+
+create or replace function public.mt_yonetici_mi()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+      from auth.users u
+      join public.yoneticiler y on y.email = lower(u.email)
+     where u.id = auth.uid()
+       and u.email_confirmed_at is not null
+  );
+$$;
+
+create or replace function public.mt_yonetim()
+returns table (id uuid, ad text, grup text, notlar jsonb, ortalama numeric, olusturma timestamptz, guncelleme timestamptz)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.mt_yonetici_mi() then
+    raise exception 'yetkisiz';
+  end if;
+  return query
+    select o.id, o.ad, o.grup, o.notlar, o.ortalama, o.olusturma, o.guncelleme
+      from public.ogrenciler o
+     order by o.ortalama desc, o.ad;
+end;
+$$;
+
+create or replace function public.mt_yonetim_sil(p_id uuid)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  n int;
+begin
+  if not public.mt_yonetici_mi() then
+    raise exception 'yetkisiz';
+  end if;
+  delete from public.ogrenciler where id = p_id;
+  get diagnostics n = row_count;
+  return n > 0;
+end;
+$$;
+
+revoke all on function public.mt_yonetici_mi() from public, anon;
+revoke all on function public.mt_yonetim() from public, anon;
+revoke all on function public.mt_yonetim_sil(uuid) from public, anon;
+grant execute on function public.mt_yonetici_mi() to authenticated;
+grant execute on function public.mt_yonetim() to authenticated;
+grant execute on function public.mt_yonetim_sil(uuid) to authenticated;
